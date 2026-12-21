@@ -17,29 +17,21 @@ const stationRecords = parse(fs.readFileSync('./stationseng1.csv', 'utf-8'), {
   columns: ['A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P']
 });
 const stationDatabase = stationRecords
-    .map(row => {
-        const lon = parseFloat(row['J']);
-        const lat = parseFloat(row['K']);
-        const x = Math.round(parseFloat(row['L']) + parseFloat(row['N'] || 0));
-        const y = Math.round(parseFloat(row['M']) + parseFloat(row['O'] || 0));
+  .map(row => {
+    const lon = parseFloat(row['J']);
+    const lat = parseFloat(row['K']);
 
-        if (
-            isNaN(lat) ||
-            isNaN(lon) ||
-            isNaN(x) ||
-            isNaN(y)
-        ) return null;
+    if (isNaN(lat) || isNaN(lon)) return null;
 
-        return {
-            code: row['A'],
-            name: row['F'],
-            lat,
-            lon,
-            x,
-            y
-        };
-    })
-    .filter(Boolean);
+    return {
+      code: row['A'],
+      name: row['F'],
+      subprefectureCode: (row['H'] || '').trim(), // column H
+      lat,
+      lon
+    };
+  })
+  .filter(Boolean);
 // ------------------------------
 // Helpers
 // ------------------------------
@@ -240,36 +232,28 @@ app.get('/acmap-color', (req, res) => {
   res.json(latestAcStations);
 });
 app.get("/stations", (req, res) => {
+  if (!latestStations.length) {
+    return res.status(503).json({ error: "Cache not ready yet" });
+  }
 
-    if (!latestStations.length) {
-        return res.status(503).json({ error: "Cache not ready yet" });
-    }
+  const colorMap = new Map(latestStations.map(s => [s[0], s]));
 
-    // Create a fast lookup: code -> [code, r, g, b]
-    const colorMap = new Map(
-        latestStations.map(s => [s[0], s])
-    );
+  const stations = stationDatabase.map(station => {
+    const color = colorMap.get(station.code);
 
-    const stations = stationDatabase.map(station => {
+    return [
+      station.code,
+      station.name,
+      station.lat,
+      station.lon,
+      station.subprefectureCode,
+      color ? color[1] : 0,
+      color ? color[2] : 0,
+      color ? color[3] : 0
+    ];
+  });
 
-        const color = colorMap.get(station.code);
-
-        return [
-            station.code,
-            station.name,
-            station.lat,
-            station.lon,
-            station.x,
-            station.y,
-            color ? color[1] : 0,
-            color ? color[2] : 0,
-            color ? color[3] : 0
-        ];
-
-    });
-
-    res.json(stations);
-
+  res.json(stations);
 });
 app.get('/marked-stations', (req, res) => {
   if (!latestImage) {
