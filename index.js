@@ -15,7 +15,7 @@ const PORT = process.env.PORT || 3000;
 // Config
 // ------------------------------
 const START_LAG_MS = 2000;   // where to start probing on boot (now - 2s)
-const RETRY_MS = 300;        // how fast to re-probe a frame that isn't published yet
+const RETRY_MS = 150;        // how fast to re-probe a frame that isn't published yet
 const SKIP_AFTER_MS = 3000;  // give up on a frame this far behind real time
 const JUMP_AHEAD_MS = 10000; // if this far behind, jump back to near real time
 const FETCH_TIMEOUT_MS = 3000;
@@ -40,6 +40,7 @@ const stationDatabase = stationRecords
       code: row['A'],
       name: row['F'],
       subprefectureCode: (row['H'] || '').trim(), // column H
+      prefectureCode: (row['I'] || '').trim(),    // column I
       lat,
       lon
     };
@@ -242,7 +243,7 @@ app.get('/acmap-color', (req, res) => {
   res.json(latestAcStations);
 });
 
-// Response rows: [code, name, lat, lon, subprefectureCode, r, g, b]
+// Response rows: [code, name, lat, lon, subprefectureCode, prefectureCode, r, g, b]
 app.get('/stations', (req, res) => {
   if (!latestStations.length) {
     return res.status(503).json({ error: 'Cache not ready yet' });
@@ -258,6 +259,7 @@ app.get('/stations', (req, res) => {
       station.lat,
       station.lon,
       station.subprefectureCode,
+      station.prefectureCode,
       color ? color[1] : 0,
       color ? color[2] : 0,
       color ? color[3] : 0
