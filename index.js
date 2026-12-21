@@ -2,12 +2,24 @@ import express from 'express';
 import fetch from 'node-fetch';
 import sharp from 'sharp';
 import fs from 'fs';
+import http from 'http';
 import { parse } from 'csv-parse/sync';
 import cors from 'cors';
 
 const app = express();
 app.use(cors());
+app.use(express.json());
 const PORT = process.env.PORT || 3000;
+
+// ------------------------------
+// Config
+// ------------------------------
+const START_LAG_MS = 2000;   // where to start probing on boot (now - 2s)
+const RETRY_MS = 300;        // how fast to re-probe a frame that isn't published yet
+const SKIP_AFTER_MS = 3000;  // give up on a frame this far behind real time
+const JUMP_AHEAD_MS = 10000; // if this far behind, jump back to near real time
+const FETCH_TIMEOUT_MS = 3000;
+const MAX_AGE_MS = 10000;    // data older than this is reported as stale
 
 // ------------------------------
 // Load stations once at startup
@@ -16,11 +28,12 @@ const stationRecords = parse(fs.readFileSync('./stationseng1.csv', 'utf-8'), {
   skip_empty_lines: true,
   columns: ['A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P']
 });
+
+// Public station info (no pixel coordinates exposed)
 const stationDatabase = stationRecords
   .map(row => {
     const lon = parseFloat(row['J']);
     const lat = parseFloat(row['K']);
-
     if (isNaN(lat) || isNaN(lon)) return null;
 
     return {
@@ -32,49 +45,88 @@ const stationDatabase = stationRecords
     };
   })
   .filter(Boolean);
+
+// Pixel sample points, computed once (used only for reading colors from images)
+const samplePoints = stationRecords
+  .map(row => {
+    const x = Math.round(parseFloat(row['L']) + parseFloat(row['N'] || 0));
+    const y = Math.round(parseFloat(row['M']) + parseFloat(row['O'] || 0));
+    if (isNaN(x) || isNaN(y)) return null;
+    return { code: row['A'], x, y };
+  })
+  .filter(Boolean);
+
 // ------------------------------
 // Helpers
 // ------------------------------
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const pad = n => String(n).padStart(2, '0');
+
 function toJstString(date) {
   if (!date) return null;
   const jst = new Date(date.getTime() + 9 * 60 * 60 * 1000);
   return jst.toISOString().replace('T', ' ').replace('Z', ' JST');
 }
 
-function getJmaImageUrl(offsetMs = 0) {
-  const now = new Date(Date.now() + 9 * 60 * 60 * 1000 + offsetMs);
-  const YYYY = now.getFullYear();
-  const MM = String(now.getMonth() + 1).padStart(2, '0');
-  const DD = String(now.getDate()).padStart(2, '0');
-  const hh = String(now.getHours()).padStart(2, '0');
-  const mm = String(now.getMinutes()).padStart(2, '0');
-  const ss = String(now.getSeconds()).padStart(2, '0');
-  return `http://www.kmoni.bosai.go.jp/data/map_img/RealTimeImg/jma_s/${YYYY}${MM}${DD}/${YYYY}${MM}${DD}${hh}${mm}${ss}.jma_s.gif`;
+// kind: 'jma_s' | 'acmap_s'. Uses UTC getters so it works in any server timezone.
+function buildUrl(kind, tsMs) {
+  const d = new Date(tsMs + 9 * 60 * 60 * 1000); // shift to JST
+  const ymd = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}`;
+  const hms = `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+  return `http://www.kmoni.bosai.go.jp/data/map_img/RealTimeImg/${kind}/${ymd}/${ymd}${hms}.${kind}.gif`;
 }
 
-function getAcMapUrl(offsetMs = 0) {
-  const now = new Date(Date.now() + 9 * 60 * 60 * 1000 + offsetMs);
-  const YYYY = now.getFullYear();
-  const MM = String(now.getMonth() + 1).padStart(2, '0');
-  const DD = String(now.getDate()).padStart(2, '0');
-  const hh = String(now.getHours()).padStart(2, '0');
-  const mm = String(now.getMinutes()).padStart(2, '0');
-  const ss = String(now.getSeconds()).padStart(2, '0');
-  return `http://www.kmoni.bosai.go.jp/data/map_img/RealTimeImg/acmap_s/${YYYY}${MM}${DD}/${YYYY}${MM}${DD}${hh}${mm}${ss}.acmap_s.gif`;
-}
+const isFresh = date => date && Date.now() - date.getTime() <= MAX_AGE_MS;
 
 // ------------------------------
-// Smart fallback fetcher
+// Fast frame poller
 // ------------------------------
-async function fetchWithFallback(primaryUrl, fallbackUrl) {
-  const primary = await fetch(primaryUrl);
-  if (primary.ok) return primary;
+const agent = new http.Agent({ keepAlive: true, maxSockets: 4 });
 
-  console.warn(`⚠️ Primary not ready (${primary.status}) → trying fallback...`);
-  const fallback = await fetch(fallbackUrl);
-  if (fallback.ok) return fallback;
+function startPoller(kind, onFrame) {
+  let nextTs = null;
 
-  throw new Error(`Failed to fetch both primary and fallback: ${primaryUrl}`);
+  (async function run() {
+    while (true) {
+      const nowSec = Math.floor(Date.now() / 1000) * 1000;
+
+      if (nextTs === null || nowSec - nextTs > JUMP_AHEAD_MS) {
+        nextTs = nowSec - START_LAG_MS;
+      }
+
+      // Never ask for a second that hasn't happened yet
+      if (nextTs > nowSec) {
+        await sleep(Math.max(0, nextTs - Date.now()));
+        continue;
+      }
+
+      try {
+        const res = await fetch(buildUrl(kind, nextTs), {
+          agent,
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+        });
+
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          const ts = nextTs;
+          nextTs += 1000;
+          await onFrame(buf, ts);
+          continue; // no sleep: immediately ask for the next second
+        }
+
+        // Not published yet. If it has been missing too long, skip it.
+        if (nowSec - nextTs > SKIP_AFTER_MS) {
+          console.warn(`⚠️ ${kind}: skipping missing frame ${buildUrl(kind, nextTs)} (${res.status})`);
+          nextTs += 1000;
+          continue;
+        }
+      } catch (err) {
+        console.error(`❌ ${kind} fetch error:`, err.message);
+      }
+
+      await sleep(RETRY_MS);
+    }
+  })();
 }
 
 // ------------------------------
@@ -82,13 +134,18 @@ async function fetchWithFallback(primaryUrl, fallbackUrl) {
 // ------------------------------
 let latestStations = [];
 let changedStations = [];
-let previousColors = new Map();
-let latestImage = null;
+const previousColors = new Map();
+let latestFrame = null;      // raw GIF buffer
+let latestImagePng = null;   // lazily encoded PNG
+let latestImageTs = 0;
 let lastUpdate = null;
 let lastImageUrl = null;
 let updateVersion = 0;
+
 let latestAcStations = [];
-let latestAcImage = null;
+let latestAcFrame = null;
+let latestAcImagePng = null;
+let latestAcImageTs = 0;
 let lastAcUpdate = null;
 let lastAcImageUrl = null;
 
@@ -96,151 +153,105 @@ let lastAcImageUrl = null;
 // Shared station reader
 // ------------------------------
 async function extractStationColors(buffer) {
-  const pngBuffer = await sharp(buffer).removeAlpha().png().toBuffer();
-  const { data, info } = await sharp(pngBuffer).raw().toBuffer({ resolveWithObject: true });
+  const { data, info } = await sharp(buffer)
+    .removeAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
   const { width, height } = info;
 
-  return stationRecords.map(row => {
-    const code = row['A'];
-    const name = row['F'];
-    const lon = parseFloat(row['J']);
-    const lat = parseFloat(row['K']);
-    const x = Math.round(parseFloat(row['L']) + parseFloat(row['N'] || 0));
-    const y = Math.round(parseFloat(row['M']) + parseFloat(row['O'] || 0));
-
-    if (
-      isNaN(lat) || isNaN(lon) ||
-      isNaN(x) || isNaN(y) ||
-      x < 0 || x >= width ||
-      y < 0 || y >= height
-    ) return null;
+  const out = [];
+  for (const { code, x, y } of samplePoints) {
+    if (x < 0 || x >= width || y < 0 || y >= height) continue;
 
     const idx = (y * width + x) * 3;
-    const r = data[idx];
-const g = data[idx + 1];
-const b = data[idx + 2];
-
-if (r === 0 && g === 0 && b === 0) {
-    return null;
-}
-   return [
-    code,
-    data[idx],
-    data[idx + 1],
-    data[idx + 2]
-];
-  }).filter(Boolean);
+    // Pure black is reported as [code, 0, 0, 0] so stations that go
+    // offline still register as a change instead of keeping a stale color.
+    out.push([code, data[idx], data[idx + 1], data[idx + 2]]);
+  }
+  return out;
 }
 
 // ------------------------------
-// Updaters
+// Frame handlers
 // ------------------------------
-async function updateJmaCache() {
-  try {
-    const imageUrl = getJmaImageUrl();
-    const fallbackUrl = getJmaImageUrl(-1000);
-    lastImageUrl = imageUrl;
+async function updateJmaCache(gifBuffer, frameTs) {
+  const stations = await extractStationColors(gifBuffer);
+  const changed = [];
 
-    console.log(`🔄 Fetching jma_s: ${imageUrl}`);
-    const response = await fetchWithFallback(imageUrl, fallbackUrl);
-    const gifBuffer = Buffer.from(await response.arrayBuffer());
-
-    latestImage = await sharp(gifBuffer).removeAlpha().png().toBuffer();
-    latestStations = await extractStationColors(gifBuffer);
-    changedStations = [];
-
-
-
-for (const station of latestStations) {
-
-    const code = station[0];
-    const r = station[1];
-    const g = station[2];
-    const b = station[3];
-
+  for (const station of stations) {
+    const [code, r, g, b] = station;
     const old = previousColors.get(code);
-
-    if (
-        !old ||
-        old.r !== r ||
-        old.g !== g ||
-        old.b !== b
-    ) {
-
-        previousColors.set(code, { r, g, b });
-
-        changedStations.push(station);
+    if (!old || old.r !== r || old.g !== g || old.b !== b) {
+      previousColors.set(code, { r, g, b });
+      changed.push(station);
     }
-}
-    lastUpdate = new Date();
-  if (changedStations.length > 0) {
-    updateVersion++;
-}
-    console.log(`✅ jma_s cache updated at ${toJstString(lastUpdate)}`);
-  } catch (err) {
-    console.error('❌ Error updating jma_s:', err.message);
   }
 
+  latestStations = stations;
+  changedStations = changed;
+  latestFrame = gifBuffer;
+  latestImagePng = null; // re-encode lazily on request
+  latestImageTs = frameTs;
+  lastImageUrl = buildUrl('jma_s', frameTs);
+  lastUpdate = new Date();
+  if (changed.length > 0) updateVersion++;
+
+  console.log(`✅ jma_s ${toJstString(new Date(frameTs))} (${changed.length} changed)`);
 }
 
-async function updateAcMapCache() {
-  try {
-    const imageUrl = getAcMapUrl();
-    const fallbackUrl = getAcMapUrl(-1000);
-    lastAcImageUrl = imageUrl;
+async function updateAcMapCache(gifBuffer, frameTs) {
+  latestAcStations = await extractStationColors(gifBuffer);
+  latestAcFrame = gifBuffer;
+  latestAcImagePng = null;
+  latestAcImageTs = frameTs;
+  lastAcImageUrl = buildUrl('acmap_s', frameTs);
+  lastAcUpdate = new Date();
 
-    console.log(`🔄 Fetching acmap_s: ${imageUrl}`);
-    const response = await fetchWithFallback(imageUrl, fallbackUrl);
-    const gifBuffer = Buffer.from(await response.arrayBuffer());
-
-    latestAcImage = await sharp(gifBuffer).removeAlpha().png().toBuffer();
-    latestAcStations = await extractStationColors(gifBuffer);
-    lastAcUpdate = new Date();
-
-    console.log(`✅ acmap_s cache updated at ${toJstString(lastAcUpdate)}`);
-  } catch (err) {
-    console.error('❌ Error updating acmap_s:', err.message);
-  }
+  console.log(`✅ acmap_s ${toJstString(new Date(frameTs))}`);
 }
 
 // ------------------------------
-// Run every second
+// Start polling
 // ------------------------------
-updateJmaCache();
-updateAcMapCache();
-setInterval(updateJmaCache, 1000);
-setInterval(updateAcMapCache, 1000);
+startPoller('jma_s', updateJmaCache);
+startPoller('acmap_s', updateAcMapCache);
 
 // ------------------------------
 // Routes
 // ------------------------------
 app.get('/stations-color', (req, res) => {
- if (!lastUpdate) {
-    return res.status(503).json({ error: "Cache not ready yet" });
-}
- 
-res.json({
+  if (!lastUpdate) {
+    return res.status(503).json({ error: 'Cache not ready yet' });
+  }
+  if (!isFresh(lastUpdate)) {
+    return res.status(503).json({ error: 'Data is stale' });
+  }
+  res.json({
     version: updateVersion,
     stations: changedStations
-});
+  });
 });
 
 app.get('/acmap-color', (req, res) => {
   if (!latestAcStations.length) {
     return res.status(503).json({ error: 'AC cache not ready yet' });
   }
+  if (!isFresh(lastAcUpdate)) {
+    return res.status(503).json({ error: 'AC data is stale' });
+  }
   res.json(latestAcStations);
 });
-app.get("/stations", (req, res) => {
+
+// Response rows: [code, name, lat, lon, subprefectureCode, r, g, b]
+app.get('/stations', (req, res) => {
   if (!latestStations.length) {
-    return res.status(503).json({ error: "Cache not ready yet" });
+    return res.status(503).json({ error: 'Cache not ready yet' });
   }
 
   const colorMap = new Map(latestStations.map(s => [s[0], s]));
 
   const stations = stationDatabase.map(station => {
     const color = colorMap.get(station.code);
-
     return [
       station.code,
       station.name,
@@ -253,33 +264,59 @@ app.get("/stations", (req, res) => {
     ];
   });
 
-  res.json(stations);
-});
-app.get('/marked-stations', (req, res) => {
-  if (!latestImage) {
-    return res.status(503).send('Cache not ready yet');
-  }
-  res.type('png').send(latestImage);
+  res.json({ version: updateVersion, stations });
 });
 
-app.get('/marked-acmap', (req, res) => {
-  if (!latestAcImage) {
+app.get('/marked-stations', async (req, res) => {
+  if (!latestFrame) {
+    return res.status(503).send('Cache not ready yet');
+  }
+  try {
+    if (!latestImagePng) {
+      const frame = latestFrame;
+      const png = await sharp(frame).removeAlpha().png().toBuffer();
+      if (frame === latestFrame) latestImagePng = png;
+      return res.type('png').send(png);
+    }
+    res.type('png').send(latestImagePng);
+  } catch (err) {
+    res.status(500).send('Image encoding failed');
+  }
+});
+
+app.get('/marked-acmap', async (req, res) => {
+  if (!latestAcFrame) {
     return res.status(503).send('AC cache not ready yet');
   }
-  res.type('png').send(latestAcImage);
+  try {
+    if (!latestAcImagePng) {
+      const frame = latestAcFrame;
+      const png = await sharp(frame).removeAlpha().png().toBuffer();
+      if (frame === latestAcFrame) latestAcImagePng = png;
+      return res.type('png').send(png);
+    }
+    res.type('png').send(latestAcImagePng);
+  } catch (err) {
+    res.status(500).send('Image encoding failed');
+  }
 });
 
 app.get('/status', (req, res) => {
   res.json({
     jma: {
+      fresh: !!isFresh(lastUpdate),
       lastUpdateUtc: lastUpdate ? lastUpdate.toISOString() : null,
       lastUpdateJst: toJstString(lastUpdate),
+      lastFrameJst: latestImageTs ? toJstString(new Date(latestImageTs)) : null,
       lastImageUrl,
-      stationsCached: latestStations.length
+      stationsCached: latestStations.length,
+      version: updateVersion
     },
     acmap: {
+      fresh: !!isFresh(lastAcUpdate),
       lastUpdateUtc: lastAcUpdate ? lastAcUpdate.toISOString() : null,
       lastUpdateJst: toJstString(lastAcUpdate),
+      lastFrameJst: latestAcImageTs ? toJstString(new Date(latestAcImageTs)) : null,
       lastImageUrl: lastAcImageUrl,
       stationsCached: latestAcStations.length
     }
@@ -290,6 +327,3 @@ app.get('/status', (req, res) => {
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
-
-
-app.use(express.json()); // Ensure JSON parsing for this route
