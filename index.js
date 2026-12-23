@@ -20,6 +20,37 @@ const SKIP_AFTER_MS = 3000;  // give up on a frame this far behind real time
 const JUMP_AHEAD_MS = 10000; // if this far behind, jump back to near real time
 const FETCH_TIMEOUT_MS = 3000;
 const MAX_AGE_MS = 10000;    // data older than this is reported as stale
+const MAX_DISTANCE = 40;     // max RGB distance from the colour scale
+
+// ------------------------------
+// Colour scale
+// ------------------------------
+// Anchors at intensity -3, -2, ... 7 (position p = 0.0, 0.1, ... 1.0).
+const SCALE = [
+  [0, 0, 205], [0, 72, 250], [0, 208, 139], [63, 250, 54], [189, 255, 12],
+  [255, 255, 0], [255, 221, 0], [255, 144, 0], [255, 68, 0], [245, 0, 0], [170, 0, 0]
+];
+
+// Position 0..1 of a colour on the scale, or null if it isn't a scale colour.
+function colorToPosition(r, g, b) {
+  let best = Infinity;
+  let position = null;
+  for (let i = 0; i < SCALE.length - 1; i++) {
+    const a = SCALE[i];
+    const d = SCALE[i + 1].map((v, k) => v - a[k]);
+    const dot = (r - a[0]) * d[0] + (g - a[1]) * d[1] + (b - a[2]) * d[2];
+    const t = Math.min(1, Math.max(0, dot / (d[0] ** 2 + d[1] ** 2 + d[2] ** 2)));
+    const dist = Math.hypot(r - a[0] - d[0] * t, g - a[1] - d[1] * t, b - a[2] - d[2] * t);
+    if (dist < best) {
+      best = dist;
+      position = (i + t) / (SCALE.length - 1);
+    }
+  }
+  return best <= MAX_DISTANCE ? position : null;
+}
+
+const toIntensity = p => Math.round((10 * p - 3) * 100) / 100;
+const toPga = p => Number((10 ** (5 * p - 2)).toPrecision(3)); // gal
 
 // ------------------------------
 // Load stations once at startup
@@ -46,6 +77,8 @@ const stationDatabase = stationRecords
     };
   })
   .filter(Boolean);
+
+const stationByCode = new Map(stationDatabase.map(s => [s.code, s]));
 
 // Pixel sample points, computed once (used only for reading colors from images)
 const samplePoints = stationRecords
@@ -78,6 +111,34 @@ function buildUrl(kind, tsMs) {
 }
 
 const isFresh = date => date && Date.now() - date.getTime() <= MAX_AGE_MS;
+
+// Station row layout shared by /stations and /max-intensity
+const toStationRow = (station, r, g, b) => [
+  station.code,
+  station.name,
+  station.lat,
+  station.lon,
+  station.subprefectureCode,
+  station.prefectureCode,
+  r,
+  g,
+  b
+];
+
+// rows: [code, r, g, b]. Returns the strongest known station, or null.
+function findMax(rows, convert) {
+  let max = null;
+  for (const [code, r, g, b] of rows) {
+    const station = stationByCode.get(code);
+    const p = station ? colorToPosition(r, g, b) : null;
+    if (p !== null && (!max || p > max.p)) max = { p, station, r, g, b };
+  }
+  if (!max) return null;
+  return {
+    value: convert(max.p),
+    station: toStationRow(max.station, max.r, max.g, max.b)
+  };
+}
 
 // ------------------------------
 // Fast frame poller
@@ -243,6 +304,21 @@ app.get('/acmap-color', (req, res) => {
   res.json(latestAcStations);
 });
 
+// Maximum intensity and PGA, each with its station
+app.get('/max-intensity', (req, res) => {
+  if (!latestStations.length || !isFresh(lastUpdate)) {
+    return res.status(503).json({ error: 'Data not ready or stale' });
+  }
+
+  const intensity = findMax(latestStations, toIntensity);
+  const pga = isFresh(lastAcUpdate) ? findMax(latestAcStations, toPga) : null;
+
+  res.json({
+    intensity: intensity && { ...intensity, frameJst: toJstString(new Date(latestImageTs)) },
+    pga: pga && { ...pga, frameJst: toJstString(new Date(latestAcImageTs)) }
+  });
+});
+
 // Response rows: [code, name, lat, lon, subprefectureCode, prefectureCode, r, g, b]
 app.get('/stations', (req, res) => {
   if (!latestStations.length) {
@@ -253,17 +329,12 @@ app.get('/stations', (req, res) => {
 
   const stations = stationDatabase.map(station => {
     const color = colorMap.get(station.code);
-    return [
-      station.code,
-      station.name,
-      station.lat,
-      station.lon,
-      station.subprefectureCode,
-      station.prefectureCode,
+    return toStationRow(
+      station,
       color ? color[1] : 0,
       color ? color[2] : 0,
       color ? color[3] : 0
-    ];
+    );
   });
 
   res.json({ version: updateVersion, stations });
