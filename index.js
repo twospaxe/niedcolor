@@ -20,37 +20,56 @@ const SKIP_AFTER_MS = 3000;  // give up on a frame this far behind real time
 const JUMP_AHEAD_MS = 10000; // if this far behind, jump back to near real time
 const FETCH_TIMEOUT_MS = 3000;
 const MAX_AGE_MS = 10000;    // data older than this is reported as stale
-const MAX_DISTANCE = 40;     // max RGB distance from the colour scale
 
 // ------------------------------
-// Colour scale
+// Colour conversion (JQuake's formula)
 // ------------------------------
-// Anchors at intensity -3, -2, ... 7 (position p = 0.0, 0.1, ... 1.0).
-const SCALE = [
-  [0, 0, 205], [0, 72, 250], [0, 208, 139], [63, 250, 54], [189, 255, 12],
-  [255, 255, 0], [255, 221, 0], [255, 144, 0], [255, 68, 0], [245, 0, 0], [170, 0, 0]
-];
-
-// Position 0..1 of a colour on the scale, or null if it isn't a scale colour.
-function colorToPosition(r, g, b) {
-  let best = Infinity;
-  let position = null;
-  for (let i = 0; i < SCALE.length - 1; i++) {
-    const a = SCALE[i];
-    const d = SCALE[i + 1].map((v, k) => v - a[k]);
-    const dot = (r - a[0]) * d[0] + (g - a[1]) * d[1] + (b - a[2]) * d[2];
-    const t = Math.min(1, Math.max(0, dot / (d[0] ** 2 + d[1] ** 2 + d[2] ** 2)));
-    const dist = Math.hypot(r - a[0] - d[0] * t, g - a[1] - d[1] * t, b - a[2] - d[2] * t);
-    if (dist < best) {
-      best = dist;
-      position = (i + t) / (SCALE.length - 1);
-    }
+// Same as Java's Color.RGBtoHSB, with all values 0..1
+function rgbToHsb(r, g, b) {
+  const max = Math.max(r, g, b);
+  const delta = max - Math.min(r, g, b);
+  let h = 0;
+  if (delta !== 0) {
+    if (max === r) h = (g - b) / delta;
+    else if (max === g) h = 2 + (b - r) / delta;
+    else h = 4 + (r - g) / delta;
+    h /= 6;
+    if (h < 0) h += 1;
   }
-  return best <= MAX_DISTANCE ? position : null;
+  return [h, max === 0 ? 0 : delta / max, max / 255];
 }
 
-const toIntensity = p => Math.round((10 * p - 3) * 100) / 100;
-const toPga = p => Number((10 ** (5 * p - 2)).toPrecision(3)); // gal
+// Position (about 0..1) on the scale, or null if the pixel carries no reading.
+function colorToPosition(r, g, b) {
+  const [h, s, v] = rgbToHsb(r, g, b);
+  if (v <= 0.1 || s <= 0.75) return null;
+
+  let y;
+  if (h > 0.1476) {
+    y = 280.31 * h ** 6 - 916.05 * h ** 5 + 1142.6 * h ** 4
+      - 709.95 * h ** 3 + 234.65 * h ** 2 - 40.27 * h + 3.2217;
+  } else if (h > 0.001) {
+    y = 120.87 * h ** 4 - 40.129 * h ** 3 + 5.8593 * h ** 2
+      - 2.4588 * h + 0.90571;
+  } else {
+    y = -0.005171 * v ** 2 - 0.3282 * v + 1.2236;
+  }
+  return Math.max(0, y);
+}
+
+// JQuake keeps one decimal, cutting off the second rather than rounding it
+const toIntensity = p => Math.trunc(Math.round((10 * p - 3) * 100) / 10) / 10;
+// gal, capped at 980 like JQuake
+const toPga = p => Number(Math.min(10 ** (5 * p - 2), 980).toPrecision(3));
+
+// JMA shindo label for an intensity value
+function toShindo(i) {
+  const levels = [
+    [6.5, '7'], [6.0, '6+'], [5.5, '6-'], [5.0, '5+'], [4.5, '5-'],
+    [3.5, '4'], [2.5, '3'], [1.5, '2'], [0.5, '1']
+  ];
+  return levels.find(([min]) => i >= min)?.[1] ?? '0';
+}
 
 // ------------------------------
 // Load stations once at startup
@@ -314,7 +333,11 @@ app.get('/max-intensity', (req, res) => {
   const pga = isFresh(lastAcUpdate) ? findMax(latestAcStations, toPga) : null;
 
   res.json({
-    intensity: intensity && { ...intensity, frameJst: toJstString(new Date(latestImageTs)) },
+    intensity: intensity && {
+      ...intensity,
+      shindo: toShindo(intensity.value),
+      frameJst: toJstString(new Date(latestImageTs))
+    },
     pga: pga && { ...pga, frameJst: toJstString(new Date(latestAcImageTs)) }
   });
 });
