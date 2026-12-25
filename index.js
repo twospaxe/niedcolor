@@ -22,9 +22,8 @@ const FETCH_TIMEOUT_MS = 3000;
 const MAX_AGE_MS = 10000;    // data older than this is reported as stale
 
 // ------------------------------
-// Colour conversion (JQuake's formula)
+// Colour conversion 
 // ------------------------------
-// Same as Java's Color.RGBtoHSB, with all values 0..1
 function rgbToHsb(r, g, b) {
   const max = Math.max(r, g, b);
   const delta = max - Math.min(r, g, b);
@@ -57,9 +56,9 @@ function colorToPosition(r, g, b) {
   return Math.max(0, y);
 }
 
-// JQuake keeps one decimal, cutting off the second rather than rounding it
+
 const toIntensity = p => Math.trunc(Math.round((10 * p - 3) * 100) / 10) / 10;
-// gal, capped at 980 like JQuake
+
 const toPga = p => Number(Math.min(10 ** (5 * p - 2), 980).toPrecision(3));
 
 // JMA shindo label for an intensity value
@@ -323,7 +322,9 @@ app.get('/acmap-color', (req, res) => {
   res.json(latestAcStations);
 });
 
-// Maximum intensity and PGA, each with its station
+// Maximum intensity and PGA, each with its station.
+// processedAtMs and serverTimeMs are Unix milliseconds on the server clock,
+// so clients can time their next request without trusting their own clock.
 app.get('/max-intensity', (req, res) => {
   if (!latestStations.length || !isFresh(lastUpdate)) {
     return res.status(503).json({ error: 'Data not ready or stale' });
@@ -332,13 +333,20 @@ app.get('/max-intensity', (req, res) => {
   const intensity = findMax(latestStations, toIntensity);
   const pga = isFresh(lastAcUpdate) ? findMax(latestAcStations, toPga) : null;
 
+  res.set('Cache-Control', 'no-store');
   res.json({
+    serverTimeMs: Date.now(),
     intensity: intensity && {
       ...intensity,
       shindo: toShindo(intensity.value),
-      frameJst: toJstString(new Date(latestImageTs))
+      frameJst: toJstString(new Date(latestImageTs)),
+      processedAtMs: lastUpdate.getTime()
     },
-    pga: pga && { ...pga, frameJst: toJstString(new Date(latestAcImageTs)) }
+    pga: pga && {
+      ...pga,
+      frameJst: toJstString(new Date(latestAcImageTs)),
+      processedAtMs: lastAcUpdate.getTime()
+    }
   });
 });
 
