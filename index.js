@@ -15,7 +15,7 @@ const PORT = process.env.PORT || 3000;
 // Config
 // ------------------------------
 const START_LAG_MS = 2000;   // where to start probing on boot (now - 2s)
-const RETRY_MS = 300;        // how fast to re-probe a frame that isn't published yet
+const RETRY_MS = 150;        // how fast to re-probe a frame that isn't published yet
 const SKIP_AFTER_MS = 3000;  // give up on a frame this far behind real time
 const JUMP_AHEAD_MS = 10000; // if this far behind, jump back to near real time
 const FETCH_TIMEOUT_MS = 3000;
