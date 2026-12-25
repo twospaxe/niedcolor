@@ -15,7 +15,7 @@ const PORT = process.env.PORT || 3000;
 // Config
 // ------------------------------
 const START_LAG_MS = 2000;   // where to start probing on boot (now - 2s)
-const RETRY_MS = 150;        // how fast to re-probe a frame that isn't published yet
+const RETRY_MS = 100;        // how fast to re-probe a frame that isn't published yet
 const SKIP_AFTER_MS = 3000;  // give up on a frame this far behind real time
 const JUMP_AHEAD_MS = 10000; // if this far behind, jump back to near real time
 const FETCH_TIMEOUT_MS = 3000;
@@ -230,6 +230,21 @@ let lastAcUpdate = null;
 let lastAcImageUrl = null;
 
 // ------------------------------
+// Long polling: /live requests wait here for the next frame
+// ------------------------------
+const LIVE_HOLD_MS = 10000; // answer anyway after this long
+const AC_GRACE_MS = 100;    // how long a jma frame waits for its acmap frame
+const waiters = new Set();
+let releaseTimer = null;
+let previousImageTs = 0;    // the frame that changedStations is compared against
+
+function releaseWaiters() {
+  clearTimeout(releaseTimer);
+  releaseTimer = null;
+  for (const send of [...waiters]) send();
+}
+
+// ------------------------------
 // Shared station reader
 // ------------------------------
 async function extractStationColors(buffer) {
@@ -271,10 +286,15 @@ async function updateJmaCache(gifBuffer, frameTs) {
   changedStations = changed;
   latestFrame = gifBuffer;
   latestImagePng = null; // re-encode lazily on request
+  previousImageTs = latestImageTs;
   latestImageTs = frameTs;
   lastImageUrl = buildUrl('jma_s', frameTs);
   lastUpdate = new Date();
   if (changed.length > 0) updateVersion++;
+
+  clearTimeout(releaseTimer);
+  if (latestAcImageTs >= frameTs) releaseWaiters();
+  else releaseTimer = setTimeout(releaseWaiters, AC_GRACE_MS);
 
   console.log(`✅ jma_s ${toJstString(new Date(frameTs))} (${changed.length} changed)`);
 }
@@ -286,6 +306,7 @@ async function updateAcMapCache(gifBuffer, frameTs) {
   latestAcImageTs = frameTs;
   lastAcImageUrl = buildUrl('acmap_s', frameTs);
   lastAcUpdate = new Date();
+  if (releaseTimer && frameTs >= latestImageTs) releaseWaiters();
 
   console.log(`✅ acmap_s ${toJstString(new Date(frameTs))}`);
 }
@@ -347,6 +368,36 @@ app.get('/max-intensity', (req, res) => {
       frameJst: toJstString(new Date(latestAcImageTs)),
       processedAtMs: lastAcUpdate.getTime()
     }
+  });
+});
+
+// One request per frame: ?since=<last frame received, ms>
+// Sends only the changed stations if the client has the previous frame, otherwise all of them.
+app.get('/live', (req, res) => {
+  const since = Number(req.query.since) || 0;
+  let timer = null;
+
+  const send = () => {
+    clearTimeout(timer);
+    waiters.delete(send);
+    res.set('Cache-Control', 'no-store');
+    if (!isFresh(lastUpdate)) {
+      return res.status(503).json({ error: 'Data not ready or stale' });
+    }
+    res.json({
+      frame: latestImageTs,
+      stations: since === previousImageTs ? changedStations : latestStations,
+      pga: isFresh(lastAcUpdate) ? findMax(latestAcStations, toPga) : null
+    });
+  };
+
+  if (latestImageTs && since !== latestImageTs) return send();
+
+  waiters.add(send);
+  timer = setTimeout(send, LIVE_HOLD_MS);
+  res.on('close', () => {
+    clearTimeout(timer);
+    waiters.delete(send);
   });
 });
 
